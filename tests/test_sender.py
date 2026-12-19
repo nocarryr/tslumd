@@ -20,12 +20,20 @@ class EventListener:
         await self.results.put((args, kwargs))
 
 
-async def get_udp_message(protocol, expected_screen=None, timeout=1):
+async def get_udp_message(protocol, expected_screen=None, timeout=1, predicate=None):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
     while True:
-        data, addr = await asyncio.wait_for(protocol.queue.get(), timeout)
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise asyncio.TimeoutError
+        data, addr = await asyncio.wait_for(protocol.queue.get(), remaining)
         protocol.queue.task_done()
         parsed, _ = Message.parse(data)
-        if expected_screen is None or parsed.screen == expected_screen:
+        if (
+            (expected_screen is None or parsed.screen == expected_screen)
+            and (predicate is None or predicate(parsed))
+        ):
             return parsed, addr
 
 
@@ -628,7 +636,14 @@ async def test_broadcast_screen_updates(udp_endpoint, udp_port):
                 tx_tally = sender.tallies[t_id]
 
                 # Wait for data from the sender and parse it manually into the screen
-                parsed, addr = await get_udp_message(protocol)
+                parsed, _ = await get_udp_message(
+                    protocol,
+                    screen_index,
+                    predicate=lambda msg: any(
+                        disp.index == tally_index and disp.text == txt
+                        for disp in msg.displays
+                    ),
+                )
                 assert parsed.screen == screen_index
                 screen.update_from_message(parsed)
 
@@ -641,7 +656,14 @@ async def test_broadcast_screen_updates(udp_endpoint, udp_port):
             await sender.send_broadcast_tally(screen_index, rh_tally=TallyColor.RED)
 
             # Wait for data and parse it again into the screen
-            parsed, addr = await get_udp_message(protocol, screen_index)
+            parsed, _ = await get_udp_message(
+                protocol,
+                screen_index,
+                predicate=lambda msg: any(
+                    disp.rh_tally == TallyColor.RED
+                    for disp in msg.displays
+                ),
+            )
             assert parsed.screen == screen_index
             screen.update_from_message(parsed)
 
@@ -657,7 +679,7 @@ async def test_broadcast_screen_updates(udp_endpoint, udp_port):
             tally.rh_tally = TallyColor.GREEN
 
             # Wait for data and parse it into a separate broadcast screen
-            parsed, addr = await get_udp_message(protocol, 0xffff)
+            parsed, _ = await get_udp_message(protocol, 0xffff)
             bc_screen.update_from_message(parsed)
 
             assert tally_index in bc_screen
@@ -687,8 +709,16 @@ async def test_broadcast_screen_updates(udp_endpoint, udp_port):
         await asyncio.sleep(sender.tx_interval * 2)
 
         refreshed_screens = set()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + sender.tx_interval * 3
         while len(refreshed_screens) < len(screens):
-            parsed, addr = await get_udp_message(protocol)
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                pytest.fail(
+                    f"Timed out waiting for refreshes; received screens "
+                    f"{sorted(refreshed_screens)}"
+                )
+            parsed, _ = await get_udp_message(protocol, timeout=remaining)
             assert parsed.screen in screens
             assert parsed.screen != 0xffff
 
@@ -699,3 +729,10 @@ async def test_broadcast_screen_updates(udp_endpoint, udp_port):
             for tally in screen:
                 assert tally.text == f'Tally-{tally.id}'
                 assert tally.rh_tally == TallyColor.RED
+
+        while not protocol.queue.empty():
+            data, _ = protocol.queue.get_nowait()
+            protocol.queue.task_done()
+            parsed, _ = Message.parse(data)
+            assert parsed.screen in screens
+            assert parsed.screen != 0xffff
